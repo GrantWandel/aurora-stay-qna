@@ -17,15 +17,86 @@ RULES = """
 """
 
 
-# Retrieve the top-k relevant chunks from the vector store
-def retrieve(query: str, k: int = 2,vectorstore=None) -> list[str]:
-    results = vectorstore.similarity_search(query, k=k)
+# Hybrid retrieval (keyword BM25 + embedding search, merged with Reciprocal Rank Fusion).
+# This is the same code that was evaluated in the notebook.
+import math
+import re
+
+# Words that carry no meaning for keyword matching
+STOPWORDS = set("a an the i is are of to in at for on and or what can my how me do does be it if with that this when who will".split())
+
+
+def keyword_tokens(text: str) -> list[str]:
+    """Lower-case words; hyphenated codes such as ASH-SEA are split so 'SEA' alone still matches."""
+    return [w for w in re.findall(r"[a-z0-9$]+", text.lower()) if w not in STOPWORDS]
+
+
+class BM25:
+    """Small BM25 keyword ranker (no extra dependency)."""
+
+    def __init__(self, texts, k1=1.5, b=0.75):
+        self.k1, self.b = k1, b
+        self.tf = [{} for _ in texts]
+        for counts, text in zip(self.tf, texts):
+            for token in keyword_tokens(text):
+                counts[token] = counts.get(token, 0) + 1
+        self.lengths = [sum(c.values()) for c in self.tf]
+        self.avg_len = sum(self.lengths) / len(self.lengths)
+        doc_freq = {}
+        for counts in self.tf:
+            for token in counts:
+                doc_freq[token] = doc_freq.get(token, 0) + 1
+        n = len(texts)
+        self.idf = {t: math.log(1 + (n - df + 0.5) / (df + 0.5)) for t, df in doc_freq.items()}
+
+    def scores(self, query: str) -> list[float]:
+        query_tokens = keyword_tokens(query)
+        out = []
+        for counts, length in zip(self.tf, self.lengths):
+            score = 0.0
+            for token in query_tokens:
+                if token in counts:
+                    f = counts[token]
+                    score += self.idf[token] * f * (self.k1 + 1) / (f + self.k1 * (1 - self.b + self.b * length / self.avg_len))
+            out.append(score)
+        return out
+
+
+_keyword_index_cache = {}
+
+
+def _keyword_index(vectorstore):
+    """Build the BM25 index once per vector store, from the chunks already stored in it."""
+    key = id(vectorstore)
+    if key not in _keyword_index_cache:
+        ids = [vectorstore.index_to_docstore_id[i] for i in range(vectorstore.index.ntotal)]
+        docs = [vectorstore.docstore.search(doc_id) for doc_id in ids]
+        _keyword_index_cache[key] = (docs, BM25([d.page_content for d in docs]))
+    return _keyword_index_cache[key]
+
+
+def retrieve(query: str, k: int = 2, vectorstore=None, candidates: int = 20, rrf_k: int = 60) -> list[str]:
+    """Hybrid retrieval: the embedding search and the keyword search each rank the chunks, and
+    Reciprocal Rank Fusion merges the two rankings. The embedding model understands meaning but
+    cannot tell ASH-SEA from ASH-MIA; keyword search matches property names and rate plans exactly."""
+    docs, bm25 = _keyword_index(vectorstore)
+    position = {d.page_content: i for i, d in enumerate(docs)}
+
+    fused = {}
+    for rank, d in enumerate(vectorstore.similarity_search(query, k=candidates)):
+        i = position[d.page_content]
+        fused[i] = fused.get(i, 0.0) + 1.0 / (rrf_k + rank + 1)
+
+    scores = bm25.scores(query)
+    for rank, i in enumerate(sorted(range(len(docs)), key=lambda j: -scores[j])[:candidates]):
+        if scores[i] > 0:
+            fused[i] = fused.get(i, 0.0) + 1.0 / (rrf_k + rank + 1)
+
+    best = sorted(fused, key=lambda i: -fused[i])[:k]
 
     # Return each chunk with its content and metadata
-    return [
-        f"Content:\n{r.page_content}\n\nMetadata:\n{r.metadata}"
-        for r in results
-    ]
+    return [f"Content:\n{docs[i].page_content}\n\nMetadata:\n{docs[i].metadata}" for i in best]
+
 
 # Define the generation function that prompts the LLM with retrieved context
 def generate(query, retrieved_chunks,model) -> str:
